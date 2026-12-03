@@ -2,6 +2,10 @@
 name: My Daily Drive GBR
 
 on:
+  schedule:
+    - cron: '30 11 * * *'
+    - cron: '30 12,13,14 * * *'
+
   workflow_dispatch:
     inputs:
       mode:
@@ -40,5 +44,5 @@ jobs:
           SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
           SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
           SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
-          MODE: ${{ inputs.mode }}
+          MODE: ${{ github.event_name == 'schedule' && (github.event.schedule == '30 11 * * *' && 'full' || 'refresh') || inputs.mode }}
         run: python3 daily-drive.py
