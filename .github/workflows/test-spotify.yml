@@ -1,0 +1,110 @@
+
+name: Test Spotify Connection
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Test Spotify API
+        env:
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+          SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
+
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import base64
+          import urllib.request
+          import urllib.parse
+          import urllib.error
+
+          client_id = os.environ["SPOTIFY_CLIENT_ID"]
+          client_secret = os.environ["SPOTIFY_CLIENT_SECRET"]
+          refresh_token = os.environ["SPOTIFY_REFRESH_TOKEN"]
+
+          if not all([client_id, client_secret, refresh_token]):
+              raise SystemExit("Missing GitHub secrets.")
+
+          credentials = base64.b64encode(
+              (client_id + ":" + client_secret).encode()
+          ).decode()
+
+          data = urllib.parse.urlencode({
+              "grant_type": "refresh_token",
+              "refresh_token": refresh_token
+          }).encode()
+
+          request = urllib.request.Request(
+              "https://accounts.spotify.com/api/token",
+              data=data,
+              headers={
+                  "Authorization": "Basic " + credentials,
+                  "Content-Type": "application/x-www-form-urlencoded"
+              }
+          )
+
+          try:
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  tokens = json.load(response)
+          except urllib.error.HTTPError as error:
+              print("Authentication FAILED:", error.code)
+              raise SystemExit(1)
+
+          token = tokens["access_token"]
+
+          if tokens.get("refresh_token"):
+              print("Spotify returned a refresh token.")
+              if tokens["refresh_token"] != refresh_token:
+                  print("WARNING: Refresh token rotation detected.")
+
+          print("Authentication: SUCCESS")
+
+          tests = {
+              "Top tracks": "/me/top/tracks?limit=5",
+              "Top artists": "/me/top/artists?limit=5",
+              "Saved songs": "/me/tracks?limit=5",
+              "Recently played": "/me/player/recently-played?limit=5",
+              "Music search": "/search?q=rock&type=track&limit=5&market=MX",
+              "Podcast search": "/search?q=history&type=show&limit=5&market=MX",
+              "Podcast episodes": "/shows/5zTJWoWFOpbxCceO9UsBQV/episodes?limit=5&market=MX",
+              "Target playlist": "/playlists/3YCAv0YwxpsbRZwkqqktpQ",
+              "Playlist items": "/playlists/3YCAv0YwxpsbRZwkqqktpQ/items?limit=5"
+          }
+
+          print("\n--- SPOTIFY API TEST ---\n")
+
+          passed = 0
+
+          for name, endpoint in tests.items():
+              request = urllib.request.Request(
+                  "https://api.spotify.com/v1" + endpoint,
+                  headers={
+                      "Authorization": "Bearer " + token
+                  }
+              )
+
+              try:
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      print(f"{name}: SUCCESS ({response.status})")
+                      passed += 1
+              except urllib.error.HTTPError as error:
+                  print(f"{name}: FAILED ({error.code})")
+              except Exception as error:
+                  print(f"{name}: FAILED ({type(error).__name__})")
+
+          print(f"\nTests passed: {passed}/{len(tests)}")
+          print("Test complete. No playlist changes were made.")
+
+          if passed != len(tests):
+              raise SystemExit(1)
+          PY
