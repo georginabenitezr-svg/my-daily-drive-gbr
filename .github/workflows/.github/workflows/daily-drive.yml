@@ -1,0 +1,44 @@
+
+name: My Daily Drive GBR
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Select execution mode"
+        required: true
+        default: "preview"
+        type: choice
+        options:
+          - preview
+          - full
+          - refresh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-drive-gbr
+  cancel-in-progress: false
+
+jobs:
+  daily-drive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate Python code
+        run: python3 -m py_compile daily-drive.py
+
+      - name: Generate My Daily Drive
+        env:
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+          SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
+          MODE: ${{ inputs.mode }}
+        run: python3 daily-drive.py
