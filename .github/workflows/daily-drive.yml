@@ -19,7 +19,7 @@ on:
           - refresh
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: daily-drive-gbr
@@ -34,7 +34,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
         with:
-          persist-credentials: false
+          persist-credentials: ${{ github.event.schedule == '30 11 * * *' || inputs.mode == 'full' }}
 
       - name: Validate Python code
         run: python3 -m py_compile daily-drive.py

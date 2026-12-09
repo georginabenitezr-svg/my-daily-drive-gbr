@@ -4,7 +4,9 @@ import json
 import base64
 import random
 import time
+import hashlib
 import itertools
+import subprocess
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -23,8 +25,14 @@ MARKET = "MX"
 KNOWN_TRACKS = 9
 NEW_TRACKS = 3
 
-FAVORITE_SHOWS = [
-    "5zTJWoWFOpbxCceO9UsBQV",
+UNIVERSAL = "5zTJWoWFOpbxCceO9UsBQV"  # TU DÍA CON EL UNIVERSAL
+BLOOMBERG = "0NXF3nHMLWO7qEdaUsp99b"  # La Estrategia del Día México
+COTORRISA = "3a36uQneX1imRuopaknUqw"  # La Cotorrisa
+HISTORY_REF = "refs/heads/daily-drive-history"
+SURPRISE_TOLERANCE_MINUTES = 10
+
+FAVORITE_SHOWS = {
+    UNIVERSAL,
     "6k4CrfSSvdPqqjc1P5Zp4e",
     "6EWZSaPIMuBUEE8S84EbpT",
     "49v6HAsVRvlklTnHvSd7Zh",
@@ -32,9 +40,9 @@ FAVORITE_SHOWS = [
     "3rMNdyuGNv78L07EQnJjiu",
     "2xV7Vx7NQgAC8vMt2vZNnE",
     "2nAf8IDQG1sPEwAKdG2DyM",
-    "3a36uQneX1imRuopaknUqw",
-    "0NXF3nHMLWO7qEdaUsp99b",
-]
+    COTORRISA,
+    BLOOMBERG,
+}
 
 NEWS_KEYWORDS = [
     "noticias", "news", "universal",
@@ -101,7 +109,7 @@ def authenticate():
     print("Spotify authentication: SUCCESS")
     return tokens["access_token"]
 
-TOKEN = authenticate()
+TOKEN = None
 
 # ==========================================
 # SPOTIFY API
@@ -301,170 +309,118 @@ def is_news(name):
     name = name.casefold()
     return any(word in name for word in NEWS_KEYWORDS)
 
-def latest_episode(show_id, show_name, favorite=True):
-    result = api(
-        f"/shows/{show_id}/episodes",
-        {"market": MARKET, "limit": 10}
-    )
+def show_episodes(show_id):
+    offset = 0
+    while True:
+        result = api(
+            f"/shows/{show_id}/episodes",
+            {"market": MARKET, "limit": 50, "offset": offset}
+        )
+        for episode in unique(result.get("items", [])):
+            yield episode
+        if not result.get("next"):
+            break
+        offset += 50
 
-    episodes = unique(result.get("items", []))
 
-    if not episodes:
-        return None
-
-    episodes.sort(
+def latest_news(show_id):
+    episodes = show_episodes(show_id)
+    return max(
+        itertools.islice(episodes, 10),
         key=lambda ep: ep.get("release_date", ""),
-        reverse=True
+        default=None
     )
 
-    news = is_news(show_name)
 
-    if news:
-        episodes = episodes[:1]
+def fingerprint(value):
+    return hashlib.sha256(value.encode()).hexdigest()
 
-        if not WEEKEND:
-            episodes = [
-                ep for ep in episodes
-                if ep.get("release_date") == TODAY
-            ]
 
-    for episode in episodes:
-        resume = episode.get("resume_point") or {}
-
-        if resume.get("fully_played", False):
+def fresh_episodes(show_id, seen):
+    for episode in show_episodes(show_id):
+        if fingerprint(episode["uri"]) in seen:
             continue
+        if (episode.get("resume_point") or {}).get("fully_played"):
+            continue
+        yield episode
 
-        episode["_show_id"] = show_id
-        episode["_show_name"] = show_name
-        episode["_news"] = news
-        episode["_favorite"] = favorite
 
-        return episode
-
-    return None
-
-def favorite_podcasts():
-    episodes = []
-
-    for show_id in FAVORITE_SHOWS:
-        try:
-            show = api(
-                f"/shows/{show_id}",
-                {"market": MARKET}
-            )
-
-            episode = latest_episode(
-                show_id,
-                show.get("name", ""),
-                favorite=True
-            )
-
-            if episode:
-                episodes.append(episode)
-
-        except urllib.error.HTTPError:
-            print("A favorite podcast could not be retrieved.")
-
-    return episodes
-
-def discover_podcasts():
+def discover_podcasts(seen, previous_show):
     topics = DISCOVERY_TOPICS.copy()
     random.shuffle(topics)
-
-    episodes = []
     visited = set(FAVORITE_SHOWS)
+    discoveries = []
 
-    for topic in topics[:4]:
+    for topic in topics:
         result = api("/search", {
             "q": topic,
             "type": "show",
             "market": MARKET,
             "limit": 10
         })
-
-        shows = result.get("shows", {}).get("items", [])
-        shows = [show for show in shows if show]
+        shows = [show for show in result.get("shows", {}).get("items", []) if show]
         random.shuffle(shows)
 
-        for show in shows[:5]:
+        for show in shows:
             show_id = show.get("id")
-
-            if not show_id or show_id in visited:
+            if (
+                not show_id or show_id in visited
+                or fingerprint(show_id) == previous_show
+                or is_news(show.get("name", ""))
+            ):
                 continue
-
             visited.add(show_id)
 
-            if is_news(show.get("name", "")):
-                continue
-
             try:
-                episode = latest_episode(
-                    show_id,
-                    show.get("name", ""),
-                    favorite=False
-                )
-
-                if episode:
-                    episodes.append(episode)
-
-            except urllib.error.HTTPError:
-                continue
-
-    return episodes
-
-# ==========================================
-# BUILD DAILY DRIVE
-# ==========================================
-
-def select_podcasts(favorites, discoveries, music_minutes, previous):
-    news = [ep for ep in favorites if ep["_news"]]
-    regular = [ep for ep in favorites if not ep["_news"]]
-
-    first_options = news or regular
-
-    candidates = []
-
-    for first in first_options:
-        other = [
-            ep for ep in favorites
-            if ep["_show_id"] != first["_show_id"]
-        ]
-
-        for pair in itertools.combinations(other, 2):
-            for discovery in discoveries:
-                selected = [first, *pair, discovery]
-
-                if len({ep["_show_id"] for ep in selected}) != 4:
+                episode = next(fresh_episodes(show_id, seen), None)
+            except urllib.error.HTTPError as error:
+                if error.code in (403, 404):
                     continue
+                raise
 
-                total = music_minutes + sum(
-                    minutes(ep) for ep in selected
-                )
+            if episode:
+                discoveries.append((show_id, episode))
+                if len(discoveries) == 10:
+                    return discoveries
 
-                repeats = sum(
-                    ep["uri"] in previous for ep in selected
-                )
+    return discoveries
 
-                score = abs(TARGET_MINUTES - total)
-                score += repeats * 25
 
-                if WEEKEND:
-                    score += sum(
-                        ep["_news"] for ep in pair
-                    ) * 15
+def select_podcasts(music_minutes, seen, previous_show):
+    universal = latest_news(UNIVERSAL)
+    bloomberg = latest_news(BLOOMBERG)
+    if not universal or not bloomberg:
+        raise RuntimeError("A required news podcast has no playable episode.")
 
-                candidates.append((score, selected))
+    cotorrisa = list(itertools.islice(fresh_episodes(COTORRISA, seen), 50))
+    if not cotorrisa:
+        raise RuntimeError("No unused La Cotorrisa episodes are available.")
 
-    if not candidates:
-        raise RuntimeError(
-            "Not enough different podcasts. Playlist unchanged."
-        )
+    discoveries = discover_podcasts(seen, previous_show)
+    if not discoveries:
+        raise RuntimeError("No eligible surprise podcast was found.")
 
-    candidates.sort(key=lambda pair: pair[0])
+    remaining = TARGET_MINUTES - music_minutes - minutes(universal) - minutes(bloomberg)
+    options = []
+    for show_id, discovery in discoveries:
+        combined_target = remaining - minutes(discovery)
+        distances = [abs(combined_target - minutes(episode)) for episode in cotorrisa]
+        best_distance = min(distances)
+        closest = random.choice([
+            episode for episode, distance in zip(cotorrisa, distances)
+            if distance == best_distance
+        ])
+        options.append((best_distance, show_id, closest, discovery))
 
-    return candidates[0][1]
+    best_distance = min(option[0] for option in options)
+    _, show_id, comedy, surprise = random.choice([
+        option for option in options
+        if option[0] <= best_distance + SURPRISE_TOLERANCE_MINUTES
+    ])
+    return [universal, bloomberg, comedy, surprise], show_id
 
-def build_playlist(current):
+
+def build_playlist(current, seen, previous_show):
     known = known_music()
     discovered = discover_music(known)
 
@@ -498,15 +454,7 @@ def build_playlist(current):
         minutes(track) for track in familiar + new
     )
 
-    favorites = favorite_podcasts()
-    discoveries = discover_podcasts()
-
-    podcasts = select_podcasts(
-        favorites,
-        discoveries,
-        music_minutes,
-        previous
-    )
+    podcasts, show_id = select_podcasts(music_minutes, seen, previous_show)
 
     playlist = [podcasts[0]]
 
@@ -519,61 +467,84 @@ def build_playlist(current):
         playlist.extend(block)
         playlist.append(podcasts[index + 1])
 
-    return playlist
+    return playlist, show_id
 
 # ==========================================
 # REFRESH PODCASTS ONLY
 # ==========================================
 
+def episode_show_id(item):
+    show = item.get("show") or {}
+    if not show.get("id") and item.get("id"):
+        show = api(
+            f"/episodes/{item['id']}", {"market": MARKET}
+        ).get("show") or {}
+    return show.get("id")
+
+
 def refresh_podcasts(current):
-    if not current:
-        raise RuntimeError(
-            "Generate the full playlist first."
-        )
-
-    updated = []
-
-    for item in current:
-        if item.get("type") != "episode":
-            updated.append(item)
-            continue
-
-        show = item.get("show") or {}
-
-        if not show.get("id"):
-            details = api(
-                f"/episodes/{item['id']}",
-                {"market": MARKET}
-            )
-
-            show = details.get("show") or {}
-
-        if not show.get("id"):
-            updated.append(item)
-            continue
+    updated = current.copy()
+    for index, expected_show in ((0, UNIVERSAL), (5, BLOOMBERG)):
+        item = current[index]
+        if episode_show_id(item) != expected_show:
+            print("Run a full update to switch to the new podcast lineup.")
+            return current
 
         resume = item.get("resume_point") or {}
-
         if resume.get("resume_position_ms", 0) > 0:
-            updated.append(item)
             continue
 
-        newest = latest_episode(
-            show["id"],
-            show.get("name", ""),
-            favorite=show["id"] in FAVORITE_SHOWS
-        )
-
+        newest = latest_news(expected_show)
         if (
             newest
-            and newest.get("release_date", "")
-            > item.get("release_date", "")
+            and newest.get("release_date", "") > item.get("release_date", "")
+            and (WEEKEND or newest.get("release_date") == TODAY)
         ):
-            updated.append(newest)
-        else:
-            updated.append(item)
+            updated[index] = newest
 
     return updated
+
+
+# ==========================================
+# PERSISTENT PODCAST HISTORY
+# ==========================================
+
+def git(*args, input_text=None):
+    return subprocess.run(
+        ["git", *args], input=input_text, text=True, check=True,
+        stdout=subprocess.PIPE
+    ).stdout.strip()
+
+
+def load_history():
+    remote = git("ls-remote", "origin", HISTORY_REF)
+    if not remote:
+        return None, set(), None
+
+    git("fetch", "--no-tags", "origin", HISTORY_REF)
+    parent = git("rev-parse", "FETCH_HEAD")
+    history = json.loads(git("show", f"{parent}:podcast-history.json"))
+    return parent, set(history["episodes"]), history["last_surprise_show"]
+
+
+def save_history(parent, seen, surprise_show):
+    # The repository is public. Store fingerprints only, with no Spotify credentials.
+    contents = json.dumps({
+        "episodes": sorted(seen),
+        "last_surprise_show": fingerprint(surprise_show)
+    }, indent=2) + "\n"
+    blob = git("hash-object", "-w", "--stdin", input_text=contents)
+    tree = git(
+        "mktree", input_text=f"100644 blob {blob}\tpodcast-history.json\n"
+    )
+    parents = ["-p", parent] if parent else []
+    commit = git(
+        "-c", "user.name=github-actions[bot]",
+        "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+        "commit-tree", tree, *parents, "-m", "Record Daily Drive podcast history"
+    )
+    git("push", "origin", f"{commit}:{HISTORY_REF}")
+
 
 # ==========================================
 # VALIDATE AND SAVE
@@ -599,15 +570,28 @@ def validate(playlist):
         raise RuntimeError("Duplicate playlist items.")
 
 def main():
+    global TOKEN
+
     if MODE not in {"preview", "full", "refresh"}:
         raise RuntimeError("Invalid execution mode.")
 
+    TOKEN = authenticate()
     current = playlist_items()
 
     if MODE == "refresh":
+        validate(current)
         playlist = refresh_podcasts(current)
     else:
-        playlist = build_playlist(current)
+        parent, seen, previous_show = load_history()
+        seen.update(
+            fingerprint(item["uri"]) for item in current
+            if item["uri"].startswith("spotify:episode:")
+        )
+        if not previous_show and len(current) == 16 and current[-1].get("type") == "episode":
+            show_id = episode_show_id(current[-1])
+            if show_id:
+                previous_show = fingerprint(show_id)
+        playlist, surprise_show = build_playlist(current, seen, previous_show)
 
     validate(playlist)
 
@@ -629,6 +613,12 @@ def main():
     if uris == [item["uri"] for item in current]:
         print("No updates needed.")
         return
+
+    if MODE == "full":
+        seen.update(fingerprint(episode["uri"]) for episode in playlist[::5])
+        # Reserve episodes before publishing. A failed or ambiguous Spotify write
+        # must never permit a later run to select those same episodes.
+        save_history(parent, seen, surprise_show)
 
     api(
         f"/playlists/{PLAYLIST_ID}/items",
